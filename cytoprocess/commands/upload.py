@@ -48,6 +48,17 @@ def _extract_tsv_in_new_zip(zip_path: Path, logger) -> Path | None:
         tmp_dir = Path(tempfile.mkdtemp())
         zf.extract(tsv_name, path=tmp_dir)
 
+    # A metadata update must not carry annotations: EcoTaxa would try to match
+    # category/user names and block the import if any cannot be matched.
+    # The second row of the TSV holds the column types; reading everything as
+    # strings keeps it (and all values) untouched.
+    tsv_file = tmp_dir / tsv_name
+    df = pd.read_csv(tsv_file, sep="\t", dtype=str, keep_default_na=False)
+    annotation_cols = [c for c in df.columns if c.startswith("object_annotation_")]
+    if annotation_cols:
+        logger.debug(f"  Dropping {len(annotation_cols)} annotation column(s) for the metadata-only update")
+        df.drop(columns=annotation_cols).to_csv(tsv_file, sep="\t", index=False)
+
     # Create a new zip with just that file
     new_zip_path = tmp_dir / zip_path.name
     with zipfile.ZipFile(new_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:

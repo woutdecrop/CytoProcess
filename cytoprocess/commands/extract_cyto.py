@@ -91,6 +91,67 @@ def _get_parameter_value(parameters, path: str):
     return None
 
 
+DEFAULT_SET_NAME = 'Default (all)'
+
+
+def _is_valid_number(x) -> bool:
+    try:
+        return x is not None and x != 'NaN' and np.isfinite(float(x))
+    except (TypeError, ValueError):
+        return False
+
+
+def _compute_sets_stats(json_file: Path, sets, logger) -> pd.DataFrame:
+    """
+    Compute imaging ratio, imaged volume and analysed volume (in uL) for each set
+    of a sample. One set = one EcoTaxa acquisition.
+
+    For each set with images:
+      imaging_ratio   = images / count
+      imaged_volume   = set's imaged_volume, or, when the instrument reports NaN,
+                        analysed_volume * imaging_ratio
+      analysed_volume = imaged_volume / imaging_ratio, or, when it cannot be computed,
+                        the sample-level measurementResults.analysedVolume
+    So that concentration = n / imaged_volume = n / imaging_ratio / analysed_volume
+    """
+    columns = ['acq_id', 'acq_imaging_ratio', 'acq_imaged_volume_uL', 'acq_analysed_volume_uL', 'volume_from_instrument']
+    if sets is None:
+        logger.warning(f"No set information found in '{json_file.name}'; CytoProcess will not be able to compute subsampling factors.")
+        return pd.DataFrame(columns=columns)
+
+    # Sample-level analysed volume, used as a fallback
+    results = get_json_section(json_file, 'instrument.measurementResults', logger) or {}
+    sample_analysed_volume = results.get('analysedVolume')
+    if not _is_valid_number(sample_analysed_volume):
+        sample_analysed_volume = None
+
+    records = []
+    for s in sets.get("statistics", []):
+        images = s.get("images", 0) or 0
+        count = s.get("count", 0) or 0
+        if images <= 0 or count <= 0:
+            continue
+        imaging_ratio = images / count
+        imaged_volume = s.get("imaged_volume")
+        from_instrument = _is_valid_number(imaged_volume)
+        if from_instrument:
+            imaged_volume = float(imaged_volume)
+            analysed_volume = imaged_volume / imaging_ratio
+        elif sample_analysed_volume is not None:
+            analysed_volume = float(sample_analysed_volume)
+            imaged_volume = analysed_volume * imaging_ratio
+            logger.debug(f"Set '{s.get('name')}' has no valid imaged_volume; derived it from the sample analysed volume")
+        else:
+            logger.warning(f"Set '{s.get('name')}' in '{json_file.name}' has no valid imaged_volume nor analysed volume")
+            continue
+        records.append({'acq_id': s['name'],
+                        'acq_imaging_ratio': imaging_ratio,
+                        'acq_imaged_volume_uL': imaged_volume,
+                        'acq_analysed_volume_uL': analysed_volume,
+                        'volume_from_instrument': from_instrument})
+    return pd.DataFrame(records, columns=columns)
+
+
 def run(ctx: click.Context, project: Path, list_keys=False, force=False):
     # Housekeeping for the command
     logger = setup_logging(command="extract_cyto", project=project, debug=ctx.obj["debug"])
@@ -193,30 +254,9 @@ def run(ctx: click.Context, project: Path, list_keys=False, force=False):
                 # Use the sets definition to compute imaging ratio and imaged/analysed volume
                 # This creates one acquisition per set and we later link each particle to its acquisition
                 sets = get_json_section(json_file, 'set_information', logger)
-                # default acquisition
-                set_stats_df = pd.DataFrame({'name': sample_id,
-                                             'acq_imaging_ratio': 0,
-                                             'acq_imaged_volume_uL': 0,
-                                             'acq_analysed_volume_uL': 0}, index=[0])
-                if sets is None:
-                    logger.warning(f"No set information found in '{json_file.name}'; CytoProcess will not be able to compute subsampling factors.")
-                else:
-                    # Keep only sets with images and a valid imaged_volume
-                    sets_stats = [s for s in sets.get("statistics", []) if
-                                  s.get("images", 0) > 0 and
-                                  not s.get("imaged_volume") == 'NaN']
-                    # Compute relevant quantifies
-                    for s in sets_stats:
-                        imaging_ratio = s['images'] / s['count']
-                        analysed_volume = s['imaged_volume'] / imaging_ratio
-                        sets_stats_df = pd.concat([
-                            set_stats_df,
-                            pd.DataFrame({'name': s['name'],
-                                          'acq_imaging_ratio': imaging_ratio,
-                                          'acq_imaged_volume_uL': s['imaged_volume'],
-                                          'acq_analysed_volume_uL': analysed_volume}, index=[0])])
-                # Rename 'name' to its actual meaning
-                sets_stats_df = sets_stats_df.rename(columns={'name': 'acq_id'})
+                sets_stats_df = _compute_sets_stats(json_file, sets, logger)
+                imaging_sets = set(sets_stats_df.loc[sets_stats_df['volume_from_instrument'], 'acq_id'])
+                sets_stats_df = sets_stats_df.drop(columns='volume_from_instrument')
 
                 # Prepare data structure: list of dicts, one per particle
                 rows = []
@@ -246,7 +286,14 @@ def run(ctx: click.Context, project: Path, list_keys=False, force=False):
                         'object_id': f"{sample_id}_{particle_idx}",
                     }
 
-                    # Extract the set the particle is in based on its 'region' property
+                    # Extract the set the particle is in based on its 'region' property.
+                    # NB: two different things are determined here
+                    # - acq_id: the name of the EcoTaxa acquisition = the first set listed for
+                    #   the particle (or 'Other imaged particles' if none). It is kept stable
+                    #   because EcoTaxa's update mode cannot move objects between acquisitions.
+                    # - stats_set: the set whose statistics (imaging ratio, volumes) apply to the
+                    #   particle = the set that triggered the camera when the particle is in
+                    #   several sets.
                     acq_id = 'Other imaged particles'
                     region = particle.get('region', [])
                     if region and len(region) > 0:
@@ -254,10 +301,17 @@ def run(ctx: click.Context, project: Path, list_keys=False, force=False):
                         region = [r for r in region if r != 'All Imaged Particles']
                         if len(region) > 0:
                             acq_id = region[0]
-                        if len(region) > 1:
-                            multiple_regions.append(tuple(region))
-                            
+                    stats_set = acq_id
+                    if region and len(region) > 1:
+                        # Prefer the set that triggered the camera, i.e. the one for which
+                        # the instrument reports an imaged volume
+                        imaging_regions = [r for r in region if r in imaging_sets]
+                        if imaging_regions:
+                            stats_set = imaging_regions[0]
+                        multiple_regions.append(tuple(region))
+
                     row['acq_id'] = acq_id
+                    row['_stats_set'] = stats_set
                     
                     # Extract each mapped value
                     for json_path, column_name in object_config.items():
@@ -290,12 +344,30 @@ def run(ctx: click.Context, project: Path, list_keys=False, force=False):
                     # Count how many particles were in which combination of sets
                     unique_tuples, counts = np.unique(multiple_regions, axis=0, return_counts=True)
                     multiple_regions_counts = dict(zip(map(lambda x: ', '.join(x), unique_tuples), [int(c) for c in counts]))
-                    logger.warning(f"Some particles were in several sets: {multiple_regions_counts}; only the first set has been considered for those particles.")
+                    logger.warning(f"Some particles were in several sets: {multiple_regions_counts}; they are in the acquisition of the first set but use the statistics of the set that triggered the camera.")
 
                 # Create DataFrame and save to Parquet
                 df = pd.DataFrame(rows)
+                # Particles that are not in any specific set use the statistics of the 'Default (all)' set
+                known_sets = set(sets_stats_df['acq_id'])
+                unmatched = ~df['_stats_set'].isin(known_sets)
+                if unmatched.any() and DEFAULT_SET_NAME in known_sets:
+                    if (~unmatched).any():
+                        logger.warning(f"  {int(unmatched.sum())} imaged particle(s) are outside of any specific set; "
+                                       f"using the statistics of the '{DEFAULT_SET_NAME}' set for them")
+                    df.loc[unmatched, '_stats_set'] = DEFAULT_SET_NAME
+                # EcoTaxa stores these statistics per acquisition, so they must be identical within one
+                inconsistent = df.groupby('acq_id')['_stats_set'].nunique()
+                inconsistent = inconsistent[inconsistent > 1]
+                if not inconsistent.empty:
+                    logger.warning(f"  Acquisition(s) {inconsistent.index.tolist()} mix particles with statistics from different sets; "
+                                   f"EcoTaxa will only keep one set of values for each")
                 # add acquisition stats
-                df = df.merge(sets_stats_df, how='left', on='acq_id')
+                df = df.merge(sets_stats_df.rename(columns={'acq_id': '_stats_set'}), how='left', on='_stats_set')
+                df = df.drop(columns='_stats_set')
+                n_missing = int(df['acq_imaging_ratio'].isna().sum())
+                if n_missing:
+                    logger.warning(f"  {n_missing} particle(s) without imaging ratio / imaged volume; concentrations cannot be computed for them")
                 df.to_parquet(output_file, index=False)
                 
                 logger.info(f"  Saved {df.shape[1]} properties for {df.shape[0]} particles to\n  '{output_file}'")
